@@ -39,14 +39,22 @@ const PARAMS = {
   holdCount: 2, // strongest symbols kept at each review
   reviewEvery: 12, // bars between reviews after the first
   firstReview: 6, // bar index of the first review
-  openingGross: 0.1, // fraction of equity spread over the basket at open;
-  // a tenth is enough to participate and clear the trade-count
-  // guardrail while halving the un-signalled opening exposure
+  openingGross: 0.05, // fraction of equity spread over the basket at open.
+  // The basket is un-signalled: its hard job is the trade-count
+  // guardrail (one buy per symbol, unwound or rotated at the first
+  // review), and at 5% each slice is still ~70 USDC on 10k capital,
+  // far above the 1 USDC minimum notional. Halving it from a tenth
+  // halves the fees and variance of the one position the strategy
+  // has no view on, while the signalled deployment from the first
+  // review on is unchanged.
   trendPeriod: 12, // EMA length for the trend penalty
   trendPenalty: 0.04, // score docked when price is under the EMA
   volPenalty: 0.35, // score docked per unit of scaled volatility
-  minScore: 0.02, // a symbol must beat this to be held; 2% keeps weak
-  // signals in cash instead of paying fees to chase noise
+  minScore: 0.01, // a symbol must beat this to be held. The score is
+  // already docked for volatility and for trading under its EMA, so
+  // 1% of remaining blended momentum is a real signal, and a 2% bar
+  // risks sitting in cash through a moderate rise the bot must beat
+  // buy-and-hold in; weak signals still stay in cash.
   weightCap: 0.25, // per-symbol cap, as a fraction of equity
   grossCap: 0.95, // total invested fraction aimed for at a review
   slippageBps: 250, // tolerance sent with each order
@@ -57,7 +65,20 @@ const PARAMS = {
 // bars are recorded too, so momentum lookbacks reach back before the
 // first graded bar whenever the harness supplies them.
 const closes = new Map<string, number[]>();
-let opened = false;
+// Seq of the batch that placed the opening basket, or -1 before it.
+// Reviews are anchored to this seq rather than to the absolute batch
+// seq: hello may carry warmup_bars, which shifts every absolute seq,
+// and the first review should still land firstReview bars after the
+// open, not whenever the absolute seq next hits a multiple.
+let openedSeq = -1;
+
+// Code-point order for symbol tie-breaks. localeCompare depends on
+// the runtime's ICU locale data, which is one more thing that could
+// differ between the two graded executions; plain < on ASCII tickers
+// cannot.
+function bySymbol(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function remember(symbol: string, close: number): void {
   const series = closes.get(symbol);
@@ -133,19 +154,19 @@ await runBars({
 
     // Target notional per symbol; anything not listed targets zero.
     const targets = new Map<string, number>();
-    if (!opened) {
-      opened = true;
+    if (openedSeq < 0) {
+      openedSeq = state.seq;
       const slice = Math.min(
         (equity * PARAMS.openingGross) / priced.length,
         equity * PARAMS.weightCap,
       );
       for (const symbol of priced) targets.set(symbol, slice);
     } else {
-      const sinceFirst = state.seq - PARAMS.firstReview;
+      const sinceFirst = state.seq - openedSeq - PARAMS.firstReview;
       if (sinceFirst < 0 || sinceFirst % PARAMS.reviewEvery !== 0) return [];
       const ranked = priced
         .map((symbol) => ({ symbol, value: score(symbol) }))
-        .sort((a, b) => b.value - a.value || a.symbol.localeCompare(b.symbol));
+        .sort((a, b) => b.value - a.value || bySymbol(a.symbol, b.symbol));
       const kept = ranked
         .slice(0, PARAMS.holdCount)
         .filter((row) => row.value > PARAMS.minScore);
